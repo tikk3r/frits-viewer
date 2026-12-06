@@ -70,6 +70,12 @@ enum StretchMode {
     Asinh,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ColorMap {
+    Gray,
+    Ds9A,
+}
+
 fn visible_y_center(height: usize, pan_y: f32, scale: f32) -> f32 {
     height as f32 / 2.0 + pan_y / scale
 }
@@ -100,6 +106,7 @@ pub struct ViewerFrame {
     histogram_generation: u64,
     header: Vec<String>,
     stretch_mode: StretchMode,
+    color_map: ColorMap,
     stretch_limits: (f64, f64),
     min_max_scanning: bool,
     low_limit_text: String,
@@ -133,6 +140,7 @@ impl ViewerFrame {
             histogram_generation: 0,
             header: Vec::new(),
             stretch_mode: StretchMode::Linear,
+            color_map: ColorMap::Gray,
             stretch_limits: (0.0, 1.0),
             min_max_scanning: false,
             low_limit_text: "0".into(),
@@ -170,6 +178,7 @@ impl ViewerFrame {
             height,
             self.stretch_limits,
             self.stretch_mode,
+            self.color_map,
         );
         let image: ImageBuffer<Rgba<u8>, Vec<u8>> =
             ImageBuffer::from_raw(width as u32, height as u32, pixels)
@@ -1731,7 +1740,8 @@ impl FitsViewer {
                     .flex_row()
                     .gap_2()
                     .child(self.render_stretch_button("Log", StretchMode::Log, cx))
-                    .child(self.render_stretch_button("Asinh", StretchMode::Asinh, cx)),
+                    .child(self.render_stretch_button("Asinh", StretchMode::Asinh, cx))
+                    .child(self.render_color_map_button(cx)),
             )
     }
 
@@ -2048,6 +2058,30 @@ impl FitsViewer {
                 );
             }))
             .child(label)
+    }
+
+    fn render_color_map_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let selected = self.color_map == ColorMap::Ds9A;
+        div()
+            .id("ds9-a-colormap")
+            .flex_1()
+            .px_2()
+            .py_1()
+            .rounded_sm()
+            .bg(rgb(if selected { 0x0f3460 } else { 0x263244 }))
+            .text_sm()
+            .text_center()
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _, _window, cx| {
+                this.color_map = if this.color_map == ColorMap::Ds9A {
+                    ColorMap::Gray
+                } else {
+                    ColorMap::Ds9A
+                };
+                this.rebuild_tile_image();
+                cx.notify();
+            }))
+            .child("A")
     }
 
     fn render_limit_preset_button(
@@ -3017,6 +3051,7 @@ fn stretch_pixels(
     height: usize,
     limits: (f64, f64),
     mode: StretchMode,
+    color_map: ColorMap,
 ) -> Vec<u8> {
     let raw_range = limits.1 - limits.0;
     let range = if raw_range.abs() < 1e-10 {
@@ -3036,10 +3071,53 @@ fn stretch_pixels(
             StretchMode::Log => (1.0 + 1000.0 * normalized).ln() / 1001.0_f64.ln(),
             StretchMode::Asinh => (10.0 * normalized).asinh() / 10.0_f64.asinh(),
         };
-        let gray = (scaled * 255.0) as u8;
-        pixels.extend_from_slice(&[gray, gray, gray, 255]);
+        let (red, green, blue) = match color_map {
+            ColorMap::Gray => {
+                let gray = (scaled * 255.0) as u8;
+                (gray, gray, gray)
+            }
+            ColorMap::Ds9A => ds9_a_color(scaled),
+        };
+        // RenderImage stores BGRA; GPUI's normal image loader does this swap.
+        pixels.extend_from_slice(&[blue, green, red, 255]);
     }
     flip_rows(pixels, width, height)
+}
+
+fn ds9_a_color(value: f64) -> (u8, u8, u8) {
+    const COLOR_COUNT: usize = 1024;
+    let index = ((value.clamp(0.0, 1.0) * COLOR_COUNT as f64) as usize).min(COLOR_COUNT - 1);
+    let x = index as f32 / COLOR_COUNT as f32;
+    const RED: &[(f32, f32)] = &[(0.0, 0.0), (0.25, 0.0), (0.5, 1.0), (1.0, 1.0)];
+    const GREEN: &[(f32, f32)] = &[
+        (0.0, 0.0),
+        (0.25, 1.0),
+        (0.5, 0.0),
+        (0.77, 0.0),
+        (1.0, 1.0),
+    ];
+    const BLUE: &[(f32, f32)] = &[
+        (0.0, 0.0),
+        (0.125, 0.0),
+        (0.5, 1.0),
+        (0.64, 0.5),
+        (0.77, 0.0),
+        (1.0, 0.0),
+    ];
+    let sample = |curve: &[(f32, f32)]| {
+        let upper = curve
+            .iter()
+            .position(|(point_x, _)| *point_x >= x)
+            .unwrap_or(curve.len() - 1);
+        if upper == 0 {
+            return (curve[0].1 * u8::MAX as f32) as u8;
+        }
+        let (x1, y1) = curve[upper];
+        let (x0, y0) = curve[upper - 1];
+        let slope = (y1 - y0) / (x1 - x0);
+        (u8::MAX as f32 * (slope * (x - x0) + y0)) as u8
+    };
+    (sample(RED), sample(GREEN), sample(BLUE))
 }
 
 fn flip_rows(mut pixels: Vec<u8>, width: usize, height: usize) -> Vec<u8> {
@@ -3056,7 +3134,7 @@ fn flip_rows(mut pixels: Vec<u8>, width: usize, height: usize) -> Vec<u8> {
 mod tests {
     use super::{
         delete_limit_character, histogram_region_bins, stretch_pixels, tile_y_offset,
-        visible_y_center, StretchMode, ViewerFrame,
+        visible_y_center, ColorMap, StretchMode, ViewerFrame,
     };
     use crate::fits_loader::ImageRegion;
 
@@ -3125,17 +3203,49 @@ mod tests {
             2,
             (0.0, 1.0),
             StretchMode::Linear,
+            ColorMap::Gray,
         );
         assert_eq!(linear[0], 255); // Top row comes from the high FITS-Y row.
         assert_eq!(linear[4], 63);
-        let log = stretch_pixels(&[0.0, 0.5, 1.0], 3, 1, (0.0, 1.0), StretchMode::Log);
-        let asinh = stretch_pixels(&[0.0, 0.5, 1.0], 3, 1, (0.0, 1.0), StretchMode::Asinh);
+        let log = stretch_pixels(
+            &[0.0, 0.5, 1.0],
+            3,
+            1,
+            (0.0, 1.0),
+            StretchMode::Log,
+            ColorMap::Gray,
+        );
+        let asinh = stretch_pixels(
+            &[0.0, 0.5, 1.0],
+            3,
+            1,
+            (0.0, 1.0),
+            StretchMode::Asinh,
+            ColorMap::Gray,
+        );
         assert_eq!(log[0], 0);
         assert_eq!(log[8], 255);
         assert_ne!(log[4], asinh[4]);
 
-        let inverted = stretch_pixels(&[0.0, 0.5, 1.0], 3, 1, (1.0, 0.0), StretchMode::Linear);
+        let inverted = stretch_pixels(
+            &[0.0, 0.5, 1.0],
+            3,
+            1,
+            (1.0, 0.0),
+            StretchMode::Linear,
+            ColorMap::Gray,
+        );
         assert_eq!((inverted[0], inverted[8]), (255, 0));
+    }
+
+    #[test]
+    fn ds9_a_uses_the_official_channel_control_points() {
+        use super::ds9_a_color;
+
+        assert_eq!(ds9_a_color(0.0), (0, 0, 0));
+        assert_eq!(ds9_a_color(0.25), (0, 255, 255));
+        assert_eq!(ds9_a_color(0.5), (255, 0, 255));
+        assert_eq!(ds9_a_color(1.0), (255, 255, 0));
     }
 
     #[test]
