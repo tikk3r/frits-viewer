@@ -33,6 +33,16 @@ enum FrameAction {
     Previous,
     Next,
     TileView,
+    SingleView,
+    MultiImage,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ViewMode {
+    Single,
+    Columns,
+    Rows,
+    MultiImage,
 }
 
 #[derive(Clone, Copy)]
@@ -208,7 +218,7 @@ pub struct FitsViewer {
     frames: Vec<ViewerFrame>,
     active_frame_index: usize,
     next_frame_id: u64,
-    tile_view: bool,
+    view_mode: ViewMode,
     wcs_lock: bool,
     scale_lock: bool,
     panel_tab: PanelTab,
@@ -229,6 +239,7 @@ pub struct FitsViewer {
     pan_drag_frame_id: Option<u64>,
     cursor_view: Option<(f32, f32)>,
     cursor_readout: Option<CursorReadout>,
+    view_error: Option<String>,
 }
 
 impl std::ops::Deref for FitsViewer {
@@ -251,7 +262,7 @@ impl FitsViewer {
             frames: vec![ViewerFrame::new(0)],
             active_frame_index: 0,
             next_frame_id: 1,
-            tile_view: false,
+            view_mode: ViewMode::Single,
             wcs_lock: false,
             scale_lock: false,
             panel_tab: PanelTab::Viewport,
@@ -272,11 +283,17 @@ impl FitsViewer {
             pan_drag_frame_id: None,
             cursor_view: None,
             cursor_readout: None,
+            view_error: None,
         }
     }
 
     fn extract_active_region(&mut self, cx: &mut Context<Self>) {
-        let (Some(source), Some(region)) = (self.source.clone(), self.region_for_viewport(self.viewport_size, 1.0)) else { return };
+        let (Some(source), Some(region)) = (
+            self.source.clone(),
+            self.region_for_viewport(self.viewport_size, 1.0),
+        ) else {
+            return;
+        };
         let id = self.next_frame_id;
         self.next_frame_id = self.next_frame_id.wrapping_add(1);
         let mut frame = ViewerFrame::new(id);
@@ -289,7 +306,9 @@ impl FitsViewer {
                 let path = source.extract_region(region)?;
                 let source = Arc::new(FitsSource::open(path)?);
                 let full = source.initial_region();
-                let scale = (viewport.0 / full.width as f32).min(viewport.1 / full.height as f32).min(1.0);
+                let scale = (viewport.0 / full.width as f32)
+                    .min(viewport.1 / full.height as f32)
+                    .min(1.0);
                 let tile = source.read_region(full, scale)?;
                 anyhow::Ok((source, tile, full, scale))
             });
@@ -298,37 +317,205 @@ impl FitsViewer {
                 if let Some(frame) = this.frames.iter_mut().find(|frame| frame.id == id) {
                     match result {
                         Ok((source, tile, region, scale)) => {
-                            frame.header = source.header.clone(); frame.image_info = Some((source.width, source.height));
-                            frame.fit_basis = (region.width, region.height); frame.fit_scale = scale;
-                            frame.stretch_limits = source.stretch; frame.low_limit_text = format_limit(source.stretch.0);
-                            frame.high_limit_text = format_limit(source.stretch.1); frame.source = Some(source);
-                            frame.install_tile(tile); frame.loading_file = false;
+                            frame.header = source.header.clone();
+                            frame.image_info = Some((source.width, source.height));
+                            frame.fit_basis = (region.width, region.height);
+                            frame.fit_scale = scale;
+                            frame.stretch_limits = source.stretch;
+                            frame.low_limit_text = format_limit(source.stretch.0);
+                            frame.high_limit_text = format_limit(source.stretch.1);
+                            frame.source = Some(source);
+                            frame.install_tile(tile);
+                            frame.loading_file = false;
                         }
-                        Err(e) => { frame.loading_file = false; frame.error_msg = Some(format!("Extraction failed: {e}")); }
+                        Err(e) => {
+                            frame.loading_file = false;
+                            frame.error_msg = Some(format!("Extraction failed: {e}"));
+                        }
                     }
                     cx.notify();
                 }
             });
-        }).detach();
+        })
+        .detach();
     }
 
     fn save_active_frame(&mut self, cx: &mut Context<Self>) {
-        let Some(source) = self.source.clone() else { return };
-        let directory = source.path().parent().unwrap_or(std::path::Path::new("." )).to_path_buf();
-        let suggested = source.path().file_name().and_then(|name| name.to_str()).map(str::to_owned);
+        let Some(source) = self.source.clone() else {
+            return;
+        };
+        let directory = source
+            .path()
+            .parent()
+            .unwrap_or(std::path::Path::new("."))
+            .to_path_buf();
+        let suggested = source
+            .path()
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(str::to_owned);
         let picker = cx.prompt_for_new_path(&directory, suggested.as_deref());
         cx.spawn(async move |entity, cx| {
-            let path = match picker.await { Ok(Ok(Some(path))) => path, _ => return };
-            let result = cx.background_executor().spawn(async move {
-                std::fs::copy(source.path(), path).map(|_| ()).map_err(anyhow::Error::from)
-            }).await;
+            let path = match picker.await {
+                Ok(Ok(Some(path))) => path,
+                _ => return,
+            };
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    std::fs::copy(source.path(), path)
+                        .map(|_| ())
+                        .map_err(anyhow::Error::from)
+                })
+                .await;
             if let Err(error) = result {
-                let _ = entity.update(cx, |this, cx| { this.error_msg = Some(format!("Save failed: {error}")); cx.notify(); });
+                let _ = entity.update(cx, |this, cx| {
+                    this.error_msg = Some(format!("Save failed: {error}"));
+                    cx.notify();
+                });
             }
-        }).detach();
+        })
+        .detach();
     }
 
-    pub fn open_command_line_paths(&mut self, paths: Vec<std::path::PathBuf>, cx: &mut Context<Self>) {
+    fn show_multi_image(&mut self, cx: &mut Context<Self>) {
+        let loaded = self
+            .frames
+            .iter()
+            .filter(|frame| frame.source.is_some())
+            .collect::<Vec<_>>();
+        if loaded.len() < 2 {
+            self.view_error = Some("Load at least two FITS images first".into());
+            cx.notify();
+            return;
+        }
+        let Some(reference) = loaded[0]
+            .source
+            .as_ref()
+            .and_then(|source| source.wcs.as_ref())
+        else {
+            self.view_error = Some("Multi-image view requires WCS on every loaded image".into());
+            cx.notify();
+            return;
+        };
+        if loaded.iter().any(|frame| {
+            frame
+                .source
+                .as_ref()
+                .and_then(|source| source.wcs.as_ref())
+                .and_then(|wcs| wcs.overlay_mapping(reference))
+                .is_none()
+        }) {
+            self.view_error =
+                Some("Loaded images have incompatible WCS grids for an unwarped overlay".into());
+            cx.notify();
+            return;
+        }
+        let reference_id = loaded[0].id;
+        self.view_mode = ViewMode::MultiImage;
+        self.view_error = None;
+        self.sync_wcs_lock_from(reference_id, cx);
+        self.refresh_view_histogram();
+        cx.notify();
+    }
+
+    fn multi_image_pixel_at(&self, cursor: (f32, f32)) -> Option<(u64, usize, usize)> {
+        let reference = self.frames.iter().find_map(|frame| {
+            Some((
+                frame,
+                frame.image_info?,
+                frame.source.as_ref()?.wcs.as_ref()?,
+            ))
+        })?;
+        let (reference, (width, height), reference_wcs) = reference;
+        let scale = reference.fit_scale * reference.zoom;
+        if scale <= 0.0 || !scale.is_finite() {
+            return None;
+        }
+        let x = width as f32 / 2.0 + (cursor.0 - reference.pan.0) / scale;
+        let y = height as f32 - (height as f32 / 2.0 + (cursor.1 - reference.pan.1) / scale);
+
+        self.frames.iter().rev().find_map(|frame| {
+            let (frame_width, frame_height) = frame.image_info?;
+            let wcs = frame.source.as_ref()?.wcs.as_ref()?;
+            let (offset_x, offset_y, scale_x, scale_y) = wcs.overlay_mapping(reference_wcs)?;
+            let pixel_x = ((x as f64 - offset_x) / scale_x - 0.5).floor();
+            let pixel_y = ((y as f64 - offset_y) / scale_y - 0.5).floor();
+            (pixel_x >= 0.0
+                && pixel_x < frame_width as f64
+                && pixel_y >= 0.0
+                && pixel_y < frame_height as f64)
+                .then_some((frame.id, pixel_x as usize, pixel_y as usize))
+        })
+    }
+
+    fn multi_visible_region(&self, frame_index: usize) -> Option<ImageRegion> {
+        let reference = self.frames.iter().find(|frame| frame.source.is_some())?;
+        let reference_wcs = reference.source.as_ref()?.wcs.as_ref()?;
+        let frame = self.frames.get(frame_index)?;
+        let (width, height) = frame.image_info?;
+        let wcs = frame.source.as_ref()?.wcs.as_ref()?;
+        let (offset_x, offset_y, scale_x, scale_y) = wcs.overlay_mapping(reference_wcs)?;
+        let (reference_width, reference_height) = reference.image_info?;
+        let reference_scale = reference.fit_scale * reference.zoom;
+        if reference_scale <= 0.0 || !reference_scale.is_finite() {
+            return None;
+        }
+        let center_x = reference_width as f64 / 2.0 - reference.pan.0 as f64 / reference_scale as f64;
+        let center_y = reference_height as f64 / 2.0 + reference.pan.1 as f64 / reference_scale as f64;
+        let half_width = self.viewport_size.0 as f64 / (2.0 * reference_scale as f64);
+        let half_height = self.viewport_size.1 as f64 / (2.0 * reference_scale as f64);
+        let x0 = ((center_x - half_width - offset_x) / scale_x).max(0.0);
+        let x1 = ((center_x + half_width - offset_x) / scale_x).min(width as f64);
+        let y0 = ((center_y - half_height - offset_y) / scale_y).max(0.0);
+        let y1 = ((center_y + half_height - offset_y) / scale_y).min(height as f64);
+        if ![x0, x1, y0, y1].into_iter().all(f64::is_finite) || x0 >= x1 || y0 >= y1 {
+            return None;
+        }
+        Some(clamp_region(
+            x0 as f32,
+            y0 as f32,
+            x1 as f32,
+            y1 as f32,
+            width,
+            height,
+        ))
+    }
+
+    fn refresh_view_histogram(&mut self) {
+        if self.view_mode != ViewMode::MultiImage {
+            self.refresh_histogram();
+            return;
+        }
+        let regions = self
+            .frames
+            .iter()
+            .enumerate()
+            .filter_map(|(index, frame)| {
+                Some((
+                    frame.tile_values.as_deref()?,
+                    frame.tile_sample_size?,
+                    frame.tile_region?,
+                    frame.tile_stride?,
+                    self.multi_visible_region(index)?,
+                ))
+            })
+            .collect::<Vec<_>>();
+        let (histogram, range) = histogram_regions_bins(&regions, HISTOGRAM_BINS);
+        let frame = &mut self.frames[self.active_frame_index];
+        frame.histogram = histogram;
+        frame.histogram_range = range;
+    }
+
+    pub fn open_command_line_paths(
+        &mut self,
+        paths: Vec<std::path::PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        if !paths.is_empty() {
+            self.frames.clear();
+            self.active_frame_index = 0;
+        }
         for path in paths {
             let id = self.next_frame_id;
             self.next_frame_id = self.next_frame_id.wrapping_add(1);
@@ -348,7 +535,9 @@ impl FitsViewer {
                         match result {
                             Ok((source, tile, region)) => {
                                 let mut limits = source.stretch;
-                                if limits.1 <= limits.0 { limits.1 = limits.0 + limits.0.abs().max(1.0) * 1e-10; }
+                                if limits.1 <= limits.0 {
+                                    limits.1 = limits.0 + limits.0.abs().max(1.0) * 1e-10;
+                                }
                                 frame.header = source.header.clone();
                                 frame.image_info = Some((source.width, source.height));
                                 frame.fit_basis = (region.width, region.height);
@@ -360,14 +549,20 @@ impl FitsViewer {
                                 frame.install_tile(tile);
                                 frame.loading_file = false;
                             }
-                            Err(error) => { frame.loading_file = false; frame.error_msg = Some(format!("Failed to load: {error}")); }
+                            Err(error) => {
+                                frame.loading_file = false;
+                                frame.error_msg = Some(format!("Failed to load: {error}"));
+                            }
                         }
                         cx.notify();
                     }
                 });
-            }).detach();
+            })
+            .detach();
         }
-        if self.frames.len() > 1 { self.switch_frame(self.frames.len() - 1, cx); }
+        if self.frames.len() > 1 {
+            self.switch_frame(self.frames.len() - 1, cx);
+        }
     }
 
     fn new_frame(&mut self, cx: &mut Context<Self>) {
@@ -536,7 +731,7 @@ impl FitsViewer {
                 .detach();
             }
             LimitPreset::LocalCut if self.tile_values.is_some() => {
-                self.refresh_histogram();
+                self.refresh_view_histogram();
                 if let Some(limits) = self
                     .histogram
                     .iter()
@@ -564,7 +759,7 @@ impl FitsViewer {
         self.pan_drag_frame_id = None;
         self.cursor_view = None;
         self.cursor_readout = None;
-        self.refresh_histogram();
+        self.refresh_view_histogram();
         self.refresh_cursor_readout();
         cx.notify();
     }
@@ -624,7 +819,7 @@ impl FitsViewer {
         }
         self.refresh_cursor_readout();
         if !self.histogram_pending {
-            self.refresh_histogram();
+            self.refresh_view_histogram();
         }
     }
 
@@ -643,7 +838,7 @@ impl FitsViewer {
                     this.schedule_histogram_update(cx);
                 } else {
                     this.histogram_pending = false;
-                    this.refresh_histogram();
+                    this.refresh_view_histogram();
                     cx.notify();
                 }
             });
@@ -657,7 +852,7 @@ impl FitsViewer {
         self.last_mouse = None;
         self.histogram_generation = self.histogram_generation.wrapping_add(1);
         self.histogram_pending = false;
-        self.refresh_histogram();
+        self.refresh_view_histogram();
         cx.notify();
     }
 
@@ -855,6 +1050,41 @@ impl FitsViewer {
 
     fn refresh_cursor_readout(&mut self) {
         self.cursor_readout = None;
+        if self.view_mode == ViewMode::MultiImage {
+            let Some(cursor) = self.cursor_view else {
+                return;
+            };
+            let Some((frame_id, x, y)) = self.multi_image_pixel_at(cursor) else {
+                return;
+            };
+            let Some(frame) = self.frames.iter().find(|frame| frame.id == frame_id) else {
+                return;
+            };
+            let Some(wcs) = frame.source.as_ref().and_then(|source| source.wcs.as_ref()) else {
+                return;
+            };
+            let value = match (frame.tile_region, frame.tile_stride, &frame.tile_values) {
+                (Some(region), Some((stride_x, stride_y)), Some(values))
+                    if x >= region.x
+                        && x < region.x + region.width
+                        && y >= region.y
+                        && y < region.y + region.height =>
+                {
+                    let sample_x = (x - region.x) / stride_x;
+                    let sample_y = (y - region.y) / stride_y;
+                    values
+                        .get(sample_y * ((region.width - 1) / stride_x + 1) + sample_x)
+                        .copied()
+                }
+                _ => None,
+            };
+            self.cursor_readout = Some(CursorReadout {
+                pixel: (x + 1, y + 1),
+                world: wcs.pixel_to_world((x + 1) as f64, (y + 1) as f64),
+                value,
+            });
+            return;
+        }
         let (Some((width, height)), Some(cursor), Some(source)) =
             (self.image_info, self.cursor_view, self.source.as_ref())
         else {
@@ -1000,9 +1230,11 @@ impl FitsViewer {
                         };
                         if active {
                             this.refresh_cursor_readout();
-                            if !this.histogram_pending {
-                                this.refresh_histogram();
-                            }
+                        }
+                        if (active || this.view_mode == ViewMode::MultiImage)
+                            && !this.histogram_pending
+                        {
+                            this.refresh_view_histogram();
                         }
                         cx.notify();
                         next
@@ -1286,10 +1518,19 @@ impl Render for FitsViewer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let bounds = window.bounds();
         let total_width = (f32::from(bounds.size.width) - 300.0).max(1.0);
-        let columns = if self.tile_view { self.frames.len() } else { 1 };
+        let columns = if self.view_mode == ViewMode::Columns {
+            self.frames.len()
+        } else {
+            1
+        };
+        let rows = if self.view_mode == ViewMode::Rows {
+            self.frames.len()
+        } else {
+            1
+        };
         let viewport = (
             total_width / columns as f32,
-            (f32::from(bounds.size.height) - 44.0).max(1.0),
+            (f32::from(bounds.size.height) - 44.0).max(1.0) / rows as f32,
         );
         if self.viewport_size != viewport {
             for frame in &mut self.frames {
@@ -1305,11 +1546,15 @@ impl Render for FitsViewer {
             }
             self.viewport_size = viewport;
             if !self.histogram_pending {
-                self.refresh_histogram();
+                self.refresh_view_histogram();
             }
             if self.wcs_lock {
                 let frame_id = self.id;
                 self.sync_wcs_lock_from(frame_id, cx);
+            } else if self.view_mode == ViewMode::MultiImage {
+                if let Some(frame) = self.frames.iter().find(|frame| frame.source.is_some()) {
+                    self.sync_wcs_lock_from(frame.id, cx);
+                }
             }
         }
         div()
@@ -1502,8 +1747,18 @@ impl FitsViewer {
             )))
             .child(self.render_open_button(cx))
             .child(self.render_frame_button("New Frame", "new-frame", FrameAction::New, cx))
-            .child(self.render_frame_button("Extract to new frame", "extract-frame", FrameAction::Extract, cx))
-            .child(self.render_frame_button("Save frame to file", "save-frame", FrameAction::Save, cx))
+            .child(self.render_frame_button(
+                "Extract to new frame",
+                "extract-frame",
+                FrameAction::Extract,
+                cx,
+            ))
+            .child(self.render_frame_button(
+                "Save frame to file",
+                "save-frame",
+                FrameAction::Save,
+                cx,
+            ))
             .child(self.render_frame_button(
                 "Delete Frame",
                 "delete-frame",
@@ -1523,16 +1778,43 @@ impl FitsViewer {
                     ))
                     .child(self.render_frame_button("Next", "next-frame", FrameAction::Next, cx)),
             )
+            .child(div().text_xs().text_color(rgb(0xaaaaaa)).child("Tiling"))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap_2()
+                    .child(self.render_frame_button(
+                        "Single frame",
+                        "single-view",
+                        FrameAction::SingleView,
+                        cx,
+                    ))
+                    .child(self.render_frame_button(
+                        if self.view_mode == ViewMode::Rows {
+                            "Tile: Row"
+                        } else {
+                            "Tile: Column"
+                        },
+                        "tile-view",
+                        FrameAction::TileView,
+                        cx,
+                    )),
+            )
             .child(self.render_frame_button(
-                if self.tile_view {
-                    "Tile View: On"
-                } else {
-                    "Tile View"
-                },
-                "tile-view",
-                FrameAction::TileView,
+                "Single-frame multi-image",
+                "multi-image-view",
+                FrameAction::MultiImage,
                 cx,
             ))
+            .when_some(self.view_error.as_ref(), |el, error| {
+                el.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(0xff6b6b))
+                        .child(error.clone()),
+                )
+            })
             .child(self.render_lock_controls(cx))
     }
 
@@ -1544,7 +1826,9 @@ impl FitsViewer {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let selected = match action {
-            FrameAction::TileView => self.tile_view,
+            FrameAction::TileView => matches!(self.view_mode, ViewMode::Columns | ViewMode::Rows),
+            FrameAction::SingleView => self.view_mode == ViewMode::Single,
+            FrameAction::MultiImage => self.view_mode == ViewMode::MultiImage,
             _ => false,
         };
         div()
@@ -1572,9 +1856,19 @@ impl FitsViewer {
                     this.switch_frame(next, cx);
                 }
                 FrameAction::TileView => {
-                    this.tile_view = !this.tile_view;
+                    this.view_mode = match this.view_mode {
+                        ViewMode::Columns => ViewMode::Rows,
+                        ViewMode::Rows => ViewMode::Columns,
+                        _ => ViewMode::Columns,
+                    };
                     cx.notify();
                 }
+                FrameAction::SingleView => {
+                    this.view_mode = ViewMode::Single;
+                    this.view_error = None;
+                    cx.notify();
+                }
+                FrameAction::MultiImage => this.show_multi_image(cx),
             }))
             .child(label)
     }
@@ -1792,12 +2086,17 @@ impl FitsViewer {
         let bounds = window.bounds();
         let full_width = (f32::from(bounds.size.width) - 300.0).max(1.0);
         let viewport = (
-            if self.tile_view {
+            if self.view_mode == ViewMode::Columns {
                 full_width / self.frames.len() as f32
             } else {
                 full_width
             },
-            (f32::from(bounds.size.height) - 44.0).max(1.0),
+            (f32::from(bounds.size.height) - 44.0).max(1.0)
+                / if self.view_mode == ViewMode::Rows {
+                    self.frames.len() as f32
+                } else {
+                    1.0
+                },
         );
         let picker = cx.prompt_for_paths(PathPromptOptions {
             files: true,
@@ -1942,9 +2241,11 @@ impl FitsViewer {
                     this.limit_selection_anchor = None;
                     if this.wcs_lock {
                         this.sync_wcs_lock_from(frame_id, cx);
+                    } else if this.view_mode == ViewMode::MultiImage {
+                        this.sync_wcs_lock_from(frame_id, cx);
                     }
                     this.refresh_cursor_readout();
-                    this.refresh_histogram();
+                    this.refresh_view_histogram();
                 }
                 cx.notify();
             });
@@ -2161,7 +2462,11 @@ impl FitsViewer {
                                         this.sync_wcs_lock_from(frame_id, cx);
                                     }
                                     this.refresh_cursor_readout();
-                                    this.refresh_histogram();
+                                }
+                                if (active || this.view_mode == ViewMode::MultiImage)
+                                    && !this.histogram_pending
+                                {
+                                    this.refresh_view_histogram();
                                 }
                                 cx.notify();
                             });
@@ -2179,26 +2484,67 @@ impl FitsViewer {
         let bounds = window.bounds();
         let full_width = (f32::from(bounds.size.width) - 300.0).max(1.0);
         let height = (f32::from(bounds.size.height) - 44.0).max(1.0);
-        let frame_count = if self.tile_view { self.frames.len() } else { 1 };
-        let tile_width = full_width / frame_count as f32;
-        let indices: Vec<usize> = if self.tile_view {
-            (0..self.frames.len()).collect()
+        let frame_count = if matches!(self.view_mode, ViewMode::Columns | ViewMode::Rows) {
+            self.frames.len()
         } else {
-            vec![self.active_frame_index]
+            1
+        };
+        let tile_width = if self.view_mode == ViewMode::Columns {
+            full_width / frame_count as f32
+        } else {
+            full_width
+        };
+        let tile_height = if self.view_mode == ViewMode::Rows {
+            height / frame_count as f32
+        } else {
+            height
+        };
+        let indices: Vec<usize> = match self.view_mode {
+            ViewMode::Columns | ViewMode::Rows => (0..self.frames.len()).collect(),
+            ViewMode::MultiImage => {
+                if let Some(target) = self
+                    .frames
+                    .iter()
+                    .find_map(|frame| frame.source.as_ref()?.wcs.as_ref())
+                {
+                    self.frames
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, frame)| {
+                            let wcs = frame.source.as_ref()?.wcs.as_ref()?;
+                            wcs.overlay_mapping(target).map(|_| i)
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                }
+            }
+            ViewMode::Single => vec![self.active_frame_index],
         };
         div()
             .id("image-canvases")
             .flex_1()
             .flex()
-            .flex_row()
+            .flex_col()
+            .when(self.view_mode != ViewMode::Rows, |el| el.flex_row())
+            .when(self.view_mode == ViewMode::MultiImage, |el| el.relative())
             .overflow_hidden()
             .children(indices.into_iter().enumerate().map(|(column, index)| {
                 self.render_frame_canvas(
                     index,
-                    (tile_width, height),
+                    (tile_width, tile_height),
                     (
-                        300.0 + column as f32 * tile_width + tile_width / 2.0,
-                        44.0 + height / 2.0,
+                        300.0
+                            + if self.view_mode == ViewMode::Columns {
+                                column as f32 * tile_width + tile_width / 2.0
+                            } else {
+                                full_width / 2.0
+                            },
+                        44.0 + if self.view_mode == ViewMode::Rows {
+                            column as f32 * tile_height + tile_height / 2.0
+                        } else {
+                            height / 2.0
+                        },
                     ),
                     cx,
                 )
@@ -2222,16 +2568,54 @@ impl FitsViewer {
         } else if let (Some(render_img), Some(region), Some((width, height))) =
             (&frame.render_image, frame.tile_region, frame.image_info)
         {
-            let scale = frame.fit_scale * frame.zoom;
-            let left = (region.x as f32 + region.width as f32 / 2.0 - width as f32 / 2.0) * scale
-                + frame.pan.0;
-            let top = tile_y_offset(height, region, scale, frame.pan.1);
+            let (target_width, target_height, scale, pan, offset_x, offset_y, scale_x, scale_y) =
+                if self.view_mode == ViewMode::MultiImage {
+                    let reference = self
+                        .frames
+                        .iter()
+                        .find(|candidate| candidate.source.is_some())
+                        .unwrap();
+                    let reference_wcs = reference.source.as_ref().unwrap().wcs.as_ref().unwrap();
+                    let wcs = frame.source.as_ref().unwrap().wcs.as_ref().unwrap();
+                    let (offset_x, offset_y, scale_x, scale_y) =
+                        wcs.overlay_mapping(reference_wcs).unwrap();
+                    let (target_width, target_height) = reference.image_info.unwrap();
+                    (
+                        target_width,
+                        target_height,
+                        reference.fit_scale * reference.zoom,
+                        reference.pan,
+                        offset_x as f32,
+                        offset_y as f32,
+                        scale_x as f32,
+                        scale_y as f32,
+                    )
+                } else {
+                    (
+                        width,
+                        height,
+                        frame.fit_scale * frame.zoom,
+                        frame.pan,
+                        0.0,
+                        0.0,
+                        1.0,
+                        1.0,
+                    )
+                };
+            let left = (region.x as f32 * scale_x + offset_x + region.width as f32 * scale_x / 2.0
+                - target_width as f32 / 2.0)
+                * scale
+                + pan.0;
+            let top = (target_height as f32 / 2.0
+                - (region.y as f32 * scale_y + offset_y + region.height as f32 * scale_y / 2.0))
+                * scale
+                + pan.1;
             div()
                 .relative()
                 .left(px(left))
                 .top(px(top))
-                .w(px(region.width as f32 * scale))
-                .h(px(region.height as f32 * scale))
+                .w(px(region.width as f32 * scale_x * scale))
+                .h(px(region.height as f32 * scale_y * scale))
                 .child(
                     img(render_img.clone())
                         .object_fit(ObjectFit::Contain)
@@ -2251,6 +2635,9 @@ impl FitsViewer {
 
         div()
             .id(("image-canvas", frame_id))
+            .when(self.view_mode == ViewMode::MultiImage, |el| {
+                el.absolute().top_0().left_0().w_full().h_full()
+            })
             .flex_1()
             .flex()
             .items_center()
@@ -2261,7 +2648,27 @@ impl FitsViewer {
             .child(content)
             .on_scroll_wheel(
                 cx.listener(move |this, event: &ScrollWheelEvent, _window, cx| {
-                    let Some(index) = this.activate_frame_id(frame_id, cx) else {
+                    let target_frame_id = if this.view_mode == ViewMode::MultiImage {
+                        let hovered_frame_id = this
+                            .multi_image_pixel_at((
+                                f32::from(event.position.x) - view_center.0,
+                                f32::from(event.position.y) - view_center.1,
+                            ))
+                            .map(|(id, _, _)| id)
+                            .or_else(|| {
+                                this.frames
+                                    .iter()
+                                    .find(|frame| frame.source.is_some())
+                                    .map(|frame| frame.id)
+                            });
+                        if hovered_frame_id != Some(frame_id) {
+                            return;
+                        }
+                        frame_id
+                    } else {
+                        frame_id
+                    };
+                    let Some(index) = this.activate_frame_id(target_frame_id, cx) else {
                         return;
                     };
                     let delta = match event.delta {
@@ -2283,6 +2690,8 @@ impl FitsViewer {
                     this.schedule_histogram_update(cx);
                     if this.wcs_lock {
                         this.sync_wcs_lock_from(frame_id, cx);
+                    } else if this.view_mode == ViewMode::MultiImage {
+                        this.sync_wcs_lock_from(frame_id, cx);
                     } else if let Some(region) = region {
                         this.request_region_for(frame_id, region, scale, cx);
                     }
@@ -2295,6 +2704,24 @@ impl FitsViewer {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
+                    let position = (f32::from(event.position.x), f32::from(event.position.y));
+                    if this.view_mode == ViewMode::MultiImage {
+                        let hovered_frame_id = this
+                            .multi_image_pixel_at((
+                                position.0 - view_center.0,
+                                position.1 - view_center.1,
+                            ))
+                            .map(|(id, _, _)| id)
+                            .or_else(|| {
+                                this.frames
+                                    .iter()
+                                    .find(|frame| frame.source.is_some())
+                                    .map(|frame| frame.id)
+                            });
+                        if hovered_frame_id != Some(frame_id) {
+                            return;
+                        }
+                    }
                     if this.activate_frame_id(frame_id, cx).is_none() {
                         return;
                     }
@@ -2305,7 +2732,6 @@ impl FitsViewer {
                     this.pan_drag_frame_id = Some(frame_id);
                     this.histogram_pending = true;
                     this.histogram_generation = this.histogram_generation.wrapping_add(1);
-                    let position = (f32::from(event.position.x), f32::from(event.position.y));
                     this.last_mouse = Some(position);
                     this.cursor_view =
                         Some((position.0 - view_center.0, position.1 - view_center.1));
@@ -2316,11 +2742,31 @@ impl FitsViewer {
             .on_mouse_move(
                 cx.listener(move |this, event: &MouseMoveEvent, _window, cx| {
                     let position = (f32::from(event.position.x), f32::from(event.position.y));
+                    let frame_id = if this.view_mode == ViewMode::MultiImage && !this.pan_dragging {
+                        let Some((frame_id, _, _)) = this.multi_image_pixel_at((
+                            position.0 - view_center.0,
+                            position.1 - view_center.1,
+                        )) else {
+                            this.cursor_view = Some((
+                                position.0 - view_center.0,
+                                position.1 - view_center.1,
+                            ));
+                            this.refresh_cursor_readout();
+                            cx.notify();
+                            return;
+                        };
+                        frame_id
+                    } else {
+                        frame_id
+                    };
                     let Some(frame_index) =
                         this.frames.iter().position(|frame| frame.id == frame_id)
                     else {
                         return;
                     };
+                    if !this.pan_dragging && this.view_mode != ViewMode::Single {
+                        this.activate_frame_id(frame_id, cx);
+                    }
                     if this.pan_dragging
                         && event.dragging()
                         && this.pan_drag_frame_id == Some(frame_id)
@@ -2342,13 +2788,17 @@ impl FitsViewer {
                         };
                         if this.wcs_lock {
                             this.sync_wcs_lock_from(frame_id, cx);
+                        } else if this.view_mode == ViewMode::MultiImage {
+                            this.sync_wcs_lock_from(frame_id, cx);
                         } else if let Some(region) = region {
                             this.request_region_for(frame_id, region, scale, cx);
                         }
                         if this.frames[this.active_frame_index].id == frame_id {
                             this.refresh_cursor_readout();
                         }
-                    } else if this.frames[this.active_frame_index].id == frame_id {
+                    } else if this.frames[this.active_frame_index].id == frame_id
+                        || this.view_mode == ViewMode::MultiImage
+                    {
                         this.cursor_view =
                             Some((position.0 - view_center.0, position.1 - view_center.1));
                         this.refresh_cursor_readout();
@@ -2459,6 +2909,82 @@ fn histogram_region_bins(
                     (((value - minimum) / (maximum - minimum) * bins as f64) as usize).min(bins - 1)
                 };
                 histogram[index] += 1;
+            }
+        }
+    }
+    (histogram, (minimum, maximum))
+}
+
+fn histogram_regions_bins(
+    regions: &[(&[f64], (usize, usize), ImageRegion, (usize, usize), ImageRegion)],
+    bins: usize,
+) -> (Vec<usize>, (f64, f64)) {
+    if bins == 0 {
+        return (Vec::new(), (0.0, 1.0));
+    }
+    let mut minimum = f64::INFINITY;
+    let mut maximum = f64::NEG_INFINITY;
+    for (values, sample_size, tile, stride, visible) in regions {
+        let xs = sample_range(
+            visible.x,
+            visible.width,
+            tile.x,
+            tile.width,
+            stride.0,
+            sample_size.0,
+        );
+        let ys = sample_range(
+            visible.y,
+            visible.height,
+            tile.y,
+            tile.height,
+            stride.1,
+            sample_size.1,
+        );
+        for y in ys {
+            for x in xs.clone() {
+                let value = values[y * sample_size.0 + x];
+                if value.is_finite() {
+                    minimum = minimum.min(value);
+                    maximum = maximum.max(value);
+                }
+            }
+        }
+    }
+    if !minimum.is_finite() {
+        return (vec![0; bins], (0.0, 1.0));
+    }
+
+    let mut histogram = vec![0; bins];
+    for (values, sample_size, tile, stride, visible) in regions {
+        let xs = sample_range(
+            visible.x,
+            visible.width,
+            tile.x,
+            tile.width,
+            stride.0,
+            sample_size.0,
+        );
+        let ys = sample_range(
+            visible.y,
+            visible.height,
+            tile.y,
+            tile.height,
+            stride.1,
+            sample_size.1,
+        );
+        for y in ys {
+            for x in xs.clone() {
+                let value = values[y * sample_size.0 + x];
+                if value.is_finite() {
+                    let index = if maximum == minimum {
+                        bins / 2
+                    } else {
+                        (((value - minimum) / (maximum - minimum) * bins as f64) as usize)
+                            .min(bins - 1)
+                    };
+                    histogram[index] += 1;
+                }
             }
         }
     }

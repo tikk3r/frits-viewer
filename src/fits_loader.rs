@@ -1,7 +1,7 @@
 use fitsio::hdu::{FitsHdu, HduInfo};
+use fitsio::images::{ImageDescription, ImageType};
 use fitsio::sys;
 use fitsio::FitsFile;
-use fitsio::images::{ImageDescription, ImageType};
 use std::ffi::CString;
 use std::fs::File;
 use std::io::Read;
@@ -50,9 +50,32 @@ pub struct WcsTransform {
     increment: (f64, f64),
     rotation: f64,
     projection: String,
+    axes: (String, String),
 }
 
 impl WcsTransform {
+    pub fn overlay_mapping(&self, target: &Self) -> Option<(f64, f64, f64, f64)> {
+        let near = |a: f64, b: f64| (a - b).abs() <= a.abs().max(b.abs()).max(1.0) * 1e-8;
+        if self.projection != target.projection
+            || self.axes != target.axes
+            || !near(self.rotation, target.rotation)
+        {
+            return None;
+        }
+        let scale_x = target.increment.0 / self.increment.0;
+        let scale_y = target.increment.1 / self.increment.1;
+        if !scale_x.is_finite() || !scale_y.is_finite() || scale_x <= 0.0 || scale_y <= 0.0 {
+            return None;
+        }
+        let target_ref = target.world_to_pixel(self.reference_world.0, self.reference_world.1)?;
+        Some((
+            target_ref.0 - self.reference_pixel.0 * scale_x,
+            target_ref.1 - self.reference_pixel.1 * scale_y,
+            scale_x,
+            scale_y,
+        ))
+    }
+
     pub fn pixel_scale_x(&self) -> f64 {
         self.increment.0.abs()
     }
@@ -121,7 +144,9 @@ impl WcsTransform {
 }
 
 impl FitsSource {
-    pub fn path(&self) -> &Path { &self.path }
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
     pub fn open(path: impl AsRef<Path>) -> anyhow::Result<Self> {
         let path = path.as_ref().to_path_buf();
         let header = read_header(File::open(&path)?)?;
@@ -244,7 +269,17 @@ impl FitsSource {
     }
 
     pub fn extract_region(&self, region: ImageRegion) -> anyhow::Result<PathBuf> {
-        if region.width == 0 || region.height == 0 || region.x.checked_add(region.width).is_none_or(|x| x > self.width) || region.y.checked_add(region.height).is_none_or(|y| y > self.height) {
+        if region.width == 0
+            || region.height == 0
+            || region
+                .x
+                .checked_add(region.width)
+                .is_none_or(|x| x > self.width)
+            || region
+                .y
+                .checked_add(region.height)
+                .is_none_or(|y| y > self.height)
+        {
             anyhow::bail!("Image region is outside the FITS image");
         }
         let path = std::env::temp_dir().join(format!(
@@ -261,20 +296,59 @@ impl FitsSource {
             region.width,
             region.height,
         )?;
-        let description = ImageDescription { data_type: ImageType::Double, dimensions: &[region.height, region.width] };
-        let mut output = FitsFile::create(&path).with_custom_primary(&description).open()?;
+        let description = ImageDescription {
+            data_type: ImageType::Double,
+            dimensions: &[region.height, region.width],
+        };
+        let mut output = FitsFile::create(&path)
+            .with_custom_primary(&description)
+            .open()?;
         let hdu = output.primary_hdu()?;
         hdu.write_image(&mut output, &values)?;
         for card in &self.header {
             let key = card.get(..8).unwrap_or("").trim();
-            if key.is_empty() || matches!(key, "SIMPLE" | "BITPIX" | "NAXIS" | "NAXIS1" | "NAXIS2" | "END" | "COMMENT" | "HISTORY") { continue; }
-            let Some(value) = card.get(10..) else { continue };
+            if key.is_empty()
+                || matches!(
+                    key,
+                    "SIMPLE"
+                        | "BITPIX"
+                        | "NAXIS"
+                        | "NAXIS1"
+                        | "NAXIS2"
+                        | "END"
+                        | "COMMENT"
+                        | "HISTORY"
+                )
+            {
+                continue;
+            }
+            let Some(value) = card.get(10..) else {
+                continue;
+            };
             let value = value.split("/").next().unwrap_or("").trim();
             if key == "CRPIX1" || key == "CRPIX2" {
-                if let Ok(v) = value.parse::<f64>() { hdu.write_key(&mut output, key, v - if key == "CRPIX1" { region.x as f64 } else { region.y as f64 })?; }
-            } else if let Ok(v) = value.parse::<i64>() { hdu.write_key(&mut output, key, v)?; }
-            else if let Ok(v) = value.parse::<f64>() { hdu.write_key(&mut output, key, v)?; }
-            else if value.starts_with('\'') { hdu.write_key(&mut output, key, value.trim_matches('\'').trim().to_string())?; }
+                if let Some(v) = fits_number(value) {
+                    hdu.write_key(
+                        &mut output,
+                        key,
+                        v - if key == "CRPIX1" {
+                            region.x as f64
+                        } else {
+                            region.y as f64
+                        },
+                    )?;
+                }
+            } else if let Ok(v) = value.parse::<i64>() {
+                hdu.write_key(&mut output, key, v)?;
+            } else if let Some(v) = fits_number(value) {
+                hdu.write_key(&mut output, key, v)?;
+            } else if value.starts_with('\'') {
+                hdu.write_key(
+                    &mut output,
+                    key,
+                    value.trim_matches('\'').trim().to_string(),
+                )?;
+            }
         }
         Ok(path)
     }
@@ -310,10 +384,11 @@ fn header_value<'a>(header: &'a [String], key: &str) -> Option<&'a str> {
 }
 
 fn header_number(header: &[String], key: &str) -> Option<f64> {
-    header_value(header, key)?
-        .replace(['D', 'd'], "E")
-        .parse()
-        .ok()
+    fits_number(header_value(header, key)?)
+}
+
+fn fits_number(value: &str) -> Option<f64> {
+    value.replace(['D', 'd'], "E").parse().ok()
 }
 
 fn header_string(header: &[String], key: &str) -> Option<String> {
@@ -360,7 +435,11 @@ fn parse_wcs(header: &[String]) -> Option<WcsTransform> {
         header_number(header, "CRVAL2")? * unit_y,
     );
 
-    let ctype = if ctype_x.is_empty() { ctype_y } else { ctype_x };
+    let ctype = if ctype_x.is_empty() {
+        ctype_y.clone()
+    } else {
+        ctype_x.clone()
+    };
     let projection = [
         "-CAR", "-SIN", "-TAN", "-ARC", "-NCP", "-GLS", "-MER", "-AIT", "-STG",
     ]
@@ -412,6 +491,7 @@ fn parse_wcs(header: &[String]) -> Option<WcsTransform> {
         increment,
         rotation,
         projection,
+        axes: (ctype_x, ctype_y),
     })
 }
 
@@ -608,8 +688,8 @@ pub fn region_is_within(inner: ImageRegion, outer: ImageRegion) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        clamp_region, header_string, parse_wcs, percentile, read_header, region_is_within,
-        FitsSource, ImageRegion,
+        clamp_region, fits_number, header_string, parse_wcs, percentile, read_header,
+        region_is_within, FitsSource, ImageRegion,
     };
     use fitsio::images::{ImageDescription, ImageType};
     use fitsio::FitsFile;
@@ -809,6 +889,123 @@ mod tests {
     }
 
     #[test]
+    fn maps_compatible_wcs_grids_for_overlay() {
+        let card = |key: &str, value: &str| format!("{key:<8}= {value}");
+        let base = [
+            card("CTYPE1", "'RA---CAR'"),
+            card("CTYPE2", "'DEC--CAR'"),
+            card("CRPIX1", "1.0"),
+            card("CRPIX2", "1.0"),
+            card("CRVAL1", "180.0"),
+            card("CRVAL2", "45.0"),
+            card("CD1_1", "-0.1"),
+            card("CD2_2", "0.1"),
+        ];
+        let shifted = base
+            .iter()
+            .map(|card| {
+                if card.starts_with("CRVAL1") {
+                    "CRVAL1  = 179.9".to_string()
+                } else {
+                    card.clone()
+                }
+            })
+            .collect::<Vec<_>>();
+        let reference = parse_wcs(&base).unwrap();
+        let image = parse_wcs(&shifted).unwrap();
+        let (x, y, scale_x, scale_y) = image.overlay_mapping(&reference).unwrap();
+        assert!((x - 1.0).abs() < 1e-8);
+        assert!(y.abs() < 1e-8);
+        assert!((scale_x - 1.0).abs() < 1e-8);
+        assert!((scale_y - 1.0).abs() < 1e-8);
+    }
+
+    #[test]
+    fn extracted_region_preserves_world_coordinates() {
+        let path =
+            std::env::temp_dir().join(format!("frits-wcs-extract-{}.fits", std::process::id()));
+        let dims = [8, 6];
+        let desc = ImageDescription {
+            data_type: ImageType::Double,
+            dimensions: &dims,
+        };
+        let mut file = FitsFile::create(&path)
+            .overwrite()
+            .with_custom_primary(&desc)
+            .open()
+            .unwrap();
+        let hdu = file.primary_hdu().unwrap();
+        hdu.write_image(&mut file, &(0..48).map(|v| v as f64).collect::<Vec<_>>())
+            .unwrap();
+        hdu.write_key(&mut file, "CTYPE1", "RA---TAN").unwrap();
+        hdu.write_key(&mut file, "CTYPE2", "DEC--TAN").unwrap();
+        hdu.write_key(&mut file, "CRPIX1", 4.0_f64).unwrap();
+        hdu.write_key(&mut file, "CRPIX2", 3.0_f64).unwrap();
+        hdu.write_key(&mut file, "CRVAL1", 180.0_f64).unwrap();
+        hdu.write_key(&mut file, "CRVAL2", 45.0_f64).unwrap();
+        hdu.write_key(&mut file, "CDELT1", -0.01_f64).unwrap();
+        hdu.write_key(&mut file, "CDELT2", 0.01_f64).unwrap();
+        drop(file);
+
+        let mut source = FitsSource::open(&path).unwrap();
+        source.header = vec![
+            "CTYPE1  = 'RA---TAN'".into(),
+            "CTYPE2  = 'DEC--TAN'".into(),
+            "CRPIX1  = 4.0D+00".into(),
+            "CRPIX2  = 3.0D+00".into(),
+            "CRVAL1  = 1.8D+02".into(),
+            "CRVAL2  = 4.5D+01".into(),
+            "CDELT1  = -1.0D-02".into(),
+            "CDELT2  = 1.0D-02".into(),
+        ];
+        let region = ImageRegion {
+            x: 2,
+            y: 1,
+            width: 4,
+            height: 2,
+        };
+        let extracted_path = source.extract_region(region).unwrap();
+        let extracted = FitsSource::open(&extracted_path).unwrap();
+        assert_eq!(
+            (extracted.width, extracted.height),
+            (region.width, region.height)
+        );
+        let original_wcs = source.wcs.as_ref().unwrap();
+        let extracted_wcs = extracted.wcs.as_ref().unwrap();
+        for (x, y) in [(3.0, 2.0), (5.0, 3.0), (6.0, 2.0)] {
+            let original = original_wcs.pixel_to_world(x, y).unwrap();
+            let cutout = extracted_wcs
+                .pixel_to_world(x - region.x as f64, y - region.y as f64)
+                .unwrap();
+            assert!((original.0 - cutout.0).abs() < 1e-8);
+            assert!((original.1 - cutout.1).abs() < 1e-8);
+        }
+        let nested_region = ImageRegion {
+            x: 1,
+            y: 0,
+            width: 2,
+            height: 1,
+        };
+        let nested_path = extracted.extract_region(nested_region).unwrap();
+        let nested = FitsSource::open(&nested_path).unwrap();
+        let original = original_wcs.pixel_to_world(4.0, 2.0).unwrap();
+        let nested_world = nested
+            .wcs
+            .as_ref()
+            .unwrap()
+            .pixel_to_world(1.0, 1.0)
+            .unwrap();
+        assert!((original.0 - nested_world.0).abs() < 1e-8);
+        assert!((original.1 - nested_world.1).abs() < 1e-8);
+        drop(nested);
+        drop(extracted);
+        drop(source);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_file(extracted_path).unwrap();
+        std::fs::remove_file(nested_path).unwrap();
+    }
+
+    #[test]
     fn percentile_interpolates_between_samples() {
         assert_eq!(percentile(&[0.0, 10.0, 20.0], 0.25), 5.0);
     }
@@ -817,5 +1014,11 @@ mod tests {
     fn reads_units_containing_slashes() {
         let header = ["BUNIT   = 'Jy/beam' / image brightness".to_string()];
         assert_eq!(header_string(&header, "BUNIT"), Some("Jy/beam".into()));
+    }
+
+    #[test]
+    fn parses_fits_d_exponents_when_copying_crop_wcs() {
+        assert_eq!(fits_number("1.25D+02"), Some(125.0));
+        assert_eq!(fits_number("-3.0d-1"), Some(-0.3));
     }
 }
