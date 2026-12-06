@@ -1,0 +1,11 @@
+[package]
+name = "fits-viewer"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+gpui = "0.2"
+fitsio = "0.21"
+image = "0.25"
+smallvec = "1"
+anyhow = "1"
