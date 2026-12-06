@@ -1,6 +1,7 @@
 use fitsio::hdu::{FitsHdu, HduInfo};
 use fitsio::sys;
 use fitsio::FitsFile;
+use fitsio::images::{ImageDescription, ImageType};
 use std::ffi::CString;
 use std::fs::File;
 use std::io::Read;
@@ -8,9 +9,11 @@ use std::ops::Range;
 use std::os::raw::{c_char, c_int, c_long, c_void};
 use std::path::{Path, PathBuf};
 use std::ptr;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const LARGE_IMAGE_THRESHOLD: usize = 10_000;
 const INITIAL_TILE_SIZE: usize = 5_000;
+static EXTRACTION_ID: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ImageRegion {
@@ -118,6 +121,7 @@ impl WcsTransform {
 }
 
 impl FitsSource {
+    pub fn path(&self) -> &Path { &self.path }
     pub fn open(path: impl AsRef<Path>) -> anyhow::Result<Self> {
         let path = path.as_ref().to_path_buf();
         let header = read_header(File::open(&path)?)?;
@@ -237,6 +241,42 @@ impl FitsSource {
             anyhow::bail!("Image has no finite pixel values");
         }
         Ok((minimum, maximum))
+    }
+
+    pub fn extract_region(&self, region: ImageRegion) -> anyhow::Result<PathBuf> {
+        if region.width == 0 || region.height == 0 || region.x.checked_add(region.width).is_none_or(|x| x > self.width) || region.y.checked_add(region.height).is_none_or(|y| y > self.height) {
+            anyhow::bail!("Image region is outside the FITS image");
+        }
+        let path = std::env::temp_dir().join(format!(
+            "frits-extract-{}-{}.fits",
+            std::process::id(),
+            EXTRACTION_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        let values = read_sampled_region(
+            &self.path,
+            self.leading_axes,
+            region,
+            1,
+            1,
+            region.width,
+            region.height,
+        )?;
+        let description = ImageDescription { data_type: ImageType::Double, dimensions: &[region.height, region.width] };
+        let mut output = FitsFile::create(&path).with_custom_primary(&description).open()?;
+        let hdu = output.primary_hdu()?;
+        hdu.write_image(&mut output, &values)?;
+        for card in &self.header {
+            let key = card.get(..8).unwrap_or("").trim();
+            if key.is_empty() || matches!(key, "SIMPLE" | "BITPIX" | "NAXIS" | "NAXIS1" | "NAXIS2" | "END" | "COMMENT" | "HISTORY") { continue; }
+            let Some(value) = card.get(10..) else { continue };
+            let value = value.split("/").next().unwrap_or("").trim();
+            if key == "CRPIX1" || key == "CRPIX2" {
+                if let Ok(v) = value.parse::<f64>() { hdu.write_key(&mut output, key, v - if key == "CRPIX1" { region.x as f64 } else { region.y as f64 })?; }
+            } else if let Ok(v) = value.parse::<i64>() { hdu.write_key(&mut output, key, v)?; }
+            else if let Ok(v) = value.parse::<f64>() { hdu.write_key(&mut output, key, v)?; }
+            else if value.starts_with('\'') { hdu.write_key(&mut output, key, value.trim_matches('\'').trim().to_string())?; }
+        }
+        Ok(path)
     }
 }
 

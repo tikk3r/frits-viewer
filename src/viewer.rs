@@ -27,6 +27,8 @@ enum PanelTab {
 #[derive(Clone, Copy)]
 enum FrameAction {
     New,
+    Extract,
+    Save,
     Delete,
     Previous,
     Next,
@@ -271,6 +273,59 @@ impl FitsViewer {
             cursor_view: None,
             cursor_readout: None,
         }
+    }
+
+    fn extract_active_region(&mut self, cx: &mut Context<Self>) {
+        let (Some(source), Some(region)) = (self.source.clone(), self.region_for_viewport(self.viewport_size, 1.0)) else { return };
+        let id = self.next_frame_id;
+        self.next_frame_id = self.next_frame_id.wrapping_add(1);
+        let mut frame = ViewerFrame::new(id);
+        frame.loading_file = true;
+        self.frames.push(frame);
+        self.switch_frame(self.frames.len() - 1, cx);
+        let viewport = self.viewport_size;
+        cx.spawn(async move |entity, cx| {
+            let task = cx.background_executor().spawn(async move {
+                let path = source.extract_region(region)?;
+                let source = Arc::new(FitsSource::open(path)?);
+                let full = source.initial_region();
+                let scale = (viewport.0 / full.width as f32).min(viewport.1 / full.height as f32).min(1.0);
+                let tile = source.read_region(full, scale)?;
+                anyhow::Ok((source, tile, full, scale))
+            });
+            let result = task.await;
+            let _ = entity.update(cx, |this, cx| {
+                if let Some(frame) = this.frames.iter_mut().find(|frame| frame.id == id) {
+                    match result {
+                        Ok((source, tile, region, scale)) => {
+                            frame.header = source.header.clone(); frame.image_info = Some((source.width, source.height));
+                            frame.fit_basis = (region.width, region.height); frame.fit_scale = scale;
+                            frame.stretch_limits = source.stretch; frame.low_limit_text = format_limit(source.stretch.0);
+                            frame.high_limit_text = format_limit(source.stretch.1); frame.source = Some(source);
+                            frame.install_tile(tile); frame.loading_file = false;
+                        }
+                        Err(e) => { frame.loading_file = false; frame.error_msg = Some(format!("Extraction failed: {e}")); }
+                    }
+                    cx.notify();
+                }
+            });
+        }).detach();
+    }
+
+    fn save_active_frame(&mut self, cx: &mut Context<Self>) {
+        let Some(source) = self.source.clone() else { return };
+        let directory = source.path().parent().unwrap_or(std::path::Path::new("." )).to_path_buf();
+        let suggested = source.path().file_name().and_then(|name| name.to_str()).map(str::to_owned);
+        let picker = cx.prompt_for_new_path(&directory, suggested.as_deref());
+        cx.spawn(async move |entity, cx| {
+            let path = match picker.await { Ok(Ok(Some(path))) => path, _ => return };
+            let result = cx.background_executor().spawn(async move {
+                std::fs::copy(source.path(), path).map(|_| ()).map_err(anyhow::Error::from)
+            }).await;
+            if let Err(error) = result {
+                let _ = entity.update(cx, |this, cx| { this.error_msg = Some(format!("Save failed: {error}")); cx.notify(); });
+            }
+        }).detach();
     }
 
     fn new_frame(&mut self, cx: &mut Context<Self>) {
@@ -1405,6 +1460,8 @@ impl FitsViewer {
             )))
             .child(self.render_open_button(cx))
             .child(self.render_frame_button("New Frame", "new-frame", FrameAction::New, cx))
+            .child(self.render_frame_button("Extract to new frame", "extract-frame", FrameAction::Extract, cx))
+            .child(self.render_frame_button("Save frame to file", "save-frame", FrameAction::Save, cx))
             .child(self.render_frame_button(
                 "Delete Frame",
                 "delete-frame",
@@ -1460,6 +1517,8 @@ impl FitsViewer {
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, _, cx| match action {
                 FrameAction::New => this.new_frame(cx),
+                FrameAction::Extract => this.extract_active_region(cx),
+                FrameAction::Save => this.save_active_frame(cx),
                 FrameAction::Delete => this.delete_active_frame(cx),
                 FrameAction::Previous => {
                     let previous =
