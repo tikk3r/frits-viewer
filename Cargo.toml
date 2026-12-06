@@ -9,3 +9,6 @@ fitsio = "0.21"
 image = "0.25"
 smallvec = "1"
 anyhow = "1"
+
+[patch.crates-io]
+gpui = { path = "vendor/gpui" }

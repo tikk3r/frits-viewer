@@ -328,6 +328,48 @@ impl FitsViewer {
         }).detach();
     }
 
+    pub fn open_command_line_paths(&mut self, paths: Vec<std::path::PathBuf>, cx: &mut Context<Self>) {
+        for path in paths {
+            let id = self.next_frame_id;
+            self.next_frame_id = self.next_frame_id.wrapping_add(1);
+            let mut frame = ViewerFrame::new(id);
+            frame.loading_file = true;
+            self.frames.push(frame);
+            cx.spawn(async move |entity, cx| {
+                let task = cx.background_executor().spawn(async move {
+                    let source = Arc::new(FitsSource::open(path)?);
+                    let region = source.initial_region();
+                    let tile = source.read_region(region, 1.0)?;
+                    anyhow::Ok((source, tile, region))
+                });
+                let result = task.await;
+                let _ = entity.update(cx, |this, cx| {
+                    if let Some(frame) = this.frames.iter_mut().find(|frame| frame.id == id) {
+                        match result {
+                            Ok((source, tile, region)) => {
+                                let mut limits = source.stretch;
+                                if limits.1 <= limits.0 { limits.1 = limits.0 + limits.0.abs().max(1.0) * 1e-10; }
+                                frame.header = source.header.clone();
+                                frame.image_info = Some((source.width, source.height));
+                                frame.fit_basis = (region.width, region.height);
+                                frame.fit_scale = 1.0;
+                                frame.stretch_limits = limits;
+                                frame.low_limit_text = format_limit(limits.0);
+                                frame.high_limit_text = format_limit(limits.1);
+                                frame.source = Some(source);
+                                frame.install_tile(tile);
+                                frame.loading_file = false;
+                            }
+                            Err(error) => { frame.loading_file = false; frame.error_msg = Some(format!("Failed to load: {error}")); }
+                        }
+                        cx.notify();
+                    }
+                });
+            }).detach();
+        }
+        if self.frames.len() > 1 { self.switch_frame(self.frames.len() - 1, cx); }
+    }
+
     fn new_frame(&mut self, cx: &mut Context<Self>) {
         let id = self.next_frame_id;
         self.next_frame_id = self.next_frame_id.wrapping_add(1);

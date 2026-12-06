@@ -7,14 +7,22 @@ use gpui::{
 use viewer::FitsViewer;
 
 fn main() {
-    Application::new().run(|cx: &mut App| {
+    let paths = std::env::args_os().skip(1).map(std::path::PathBuf::from).collect::<Vec<_>>();
+    Application::new().run(move |cx: &mut App| {
         let bounds = Bounds::centered(None, size(px(900.0), px(700.0)), cx);
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 ..Default::default()
             },
-            |_window, cx| cx.new(|cx| FitsViewer::new(cx)),
+            |_window, cx| {
+                let viewer = cx.new(|cx| FitsViewer::new(cx));
+                if !paths.is_empty() {
+                    let paths = paths.clone();
+                    viewer.update(cx, |viewer, cx| viewer.open_command_line_paths(paths, cx));
+                }
+                viewer
+            },
         )
         .expect("Failed to open window");
     });
