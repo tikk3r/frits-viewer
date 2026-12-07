@@ -15,11 +15,18 @@ fn main() {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 ..Default::default()
             },
-            |_window, cx| {
+            |window, cx| {
                 let viewer = cx.new(|cx| FitsViewer::new(cx));
                 if !paths.is_empty() {
                     let paths = paths.clone();
-                    viewer.update(cx, |viewer, cx| viewer.open_command_line_paths(paths, cx));
+                    let bounds = window.bounds();
+                    let viewport = (
+                        (f32::from(bounds.size.width) - 300.0).max(1.0),
+                        (f32::from(bounds.size.height) - 44.0).max(1.0),
+                    );
+                    viewer.update(cx, |viewer, cx| {
+                        viewer.open_command_line_paths(paths, viewport, cx)
+                    });
                 }
                 viewer
             },

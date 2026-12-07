@@ -62,8 +62,8 @@ impl WcsTransform {
         {
             return None;
         }
-        let scale_x = target.increment.0 / self.increment.0;
-        let scale_y = target.increment.1 / self.increment.1;
+        let scale_x = self.increment.0 / target.increment.0;
+        let scale_y = self.increment.1 / target.increment.1;
         if !scale_x.is_finite() || !scale_y.is_finite() || scale_x <= 0.0 || scale_y <= 0.0 {
             return None;
         }
@@ -78,6 +78,10 @@ impl WcsTransform {
 
     pub fn pixel_scale_x(&self) -> f64 {
         self.increment.0.abs()
+    }
+
+    pub fn pixel_scale_y(&self) -> f64 {
+        self.increment.1.abs()
     }
 
     pub fn pixel_to_world(&self, x: f64, y: f64) -> Option<(f64, f64)> {
@@ -287,6 +291,9 @@ impl FitsSource {
             std::process::id(),
             EXTRACTION_ID.fetch_add(1, Ordering::Relaxed)
         ));
+        let has_checksums = self.header.iter().any(|card| {
+            matches!(card.get(..8).unwrap_or("").trim(), "CHECKSUM" | "DATASUM")
+        });
         let values = read_sampled_region(
             &self.path,
             self.leading_axes,
@@ -349,6 +356,13 @@ impl FitsSource {
                     value.trim_matches('\'').trim().to_string(),
                 )?;
             }
+        }
+        if has_checksums {
+            let mut status = 0;
+            unsafe {
+                sys::ffpcks(output.as_raw(), &mut status);
+            }
+            fitsio::errors::check_status(status)?;
         }
         Ok(path)
     }

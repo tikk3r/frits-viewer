@@ -17,6 +17,8 @@ use std::time::Duration;
 
 const VIEWPORT_REGION_SCALE: f32 = 1.5;
 const HISTOGRAM_BINS: usize = 64;
+const MIN_ZOOM: f32 = 1e-12;
+const MAX_ZOOM: f32 = 1e12;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PanelTab {
@@ -398,15 +400,12 @@ impl FitsViewer {
             cx.notify();
             return;
         }
-        let Some(reference) = loaded[0]
-            .source
-            .as_ref()
-            .and_then(|source| source.wcs.as_ref())
-        else {
+        let Some(reference_frame) = self.multi_image_reference(None) else {
             self.view_error = Some("Multi-image view requires WCS on every loaded image".into());
             cx.notify();
             return;
         };
+        let reference = reference_frame.source.as_ref().unwrap().wcs.as_ref().unwrap();
         if loaded.iter().any(|frame| {
             frame
                 .source
@@ -420,7 +419,7 @@ impl FitsViewer {
             cx.notify();
             return;
         }
-        let reference_id = loaded[0].id;
+        let reference_id = reference_frame.id;
         self.view_mode = ViewMode::MultiImage;
         self.view_error = None;
         self.sync_wcs_lock_from(reference_id, cx);
@@ -428,15 +427,38 @@ impl FitsViewer {
         cx.notify();
     }
 
+    fn multi_image_reference(&self, exclude_id: Option<u64>) -> Option<&ViewerFrame> {
+        self.frames
+            .iter()
+            .filter(|frame| {
+                Some(frame.id) != exclude_id
+                    && frame
+                        .source
+                        .as_ref()
+                        .and_then(|source| source.wcs.as_ref())
+                        .is_some()
+            })
+            .max_by(|left, right| {
+                let field_area = |frame: &ViewerFrame| {
+                    let (width, height) = frame.image_info?;
+                    let wcs = frame.source.as_ref()?.wcs.as_ref()?;
+                    Some(
+                        width as f64
+                            * wcs.pixel_scale_x()
+                            * height as f64
+                            * wcs.pixel_scale_y(),
+                    )
+                };
+                field_area(left)
+                    .unwrap_or(0.0)
+                    .total_cmp(&field_area(right).unwrap_or(0.0))
+            })
+    }
+
     fn multi_image_pixel_at(&self, cursor: (f32, f32)) -> Option<(u64, usize, usize)> {
-        let reference = self.frames.iter().find_map(|frame| {
-            Some((
-                frame,
-                frame.image_info?,
-                frame.source.as_ref()?.wcs.as_ref()?,
-            ))
-        })?;
-        let (reference, (width, height), reference_wcs) = reference;
+        let reference = self.multi_image_reference(None)?;
+        let (width, height) = reference.image_info?;
+        let reference_wcs = reference.source.as_ref()?.wcs.as_ref()?;
         let scale = reference.fit_scale * reference.zoom;
         if scale <= 0.0 || !scale.is_finite() {
             return None;
@@ -459,7 +481,15 @@ impl FitsViewer {
     }
 
     fn multi_visible_region(&self, frame_index: usize) -> Option<ImageRegion> {
-        let reference = self.frames.iter().find(|frame| frame.source.is_some())?;
+        self.multi_region_for_viewport(frame_index, 1.0)
+    }
+
+    fn multi_region_for_viewport(
+        &self,
+        frame_index: usize,
+        margin: f32,
+    ) -> Option<ImageRegion> {
+        let reference = self.multi_image_reference(None)?;
         let reference_wcs = reference.source.as_ref()?.wcs.as_ref()?;
         let frame = self.frames.get(frame_index)?;
         let (width, height) = frame.image_info?;
@@ -472,8 +502,10 @@ impl FitsViewer {
         }
         let center_x = reference_width as f64 / 2.0 - reference.pan.0 as f64 / reference_scale as f64;
         let center_y = reference_height as f64 / 2.0 + reference.pan.1 as f64 / reference_scale as f64;
-        let half_width = self.viewport_size.0 as f64 / (2.0 * reference_scale as f64);
-        let half_height = self.viewport_size.1 as f64 / (2.0 * reference_scale as f64);
+        let half_width = self.viewport_size.0 as f64 * margin as f64
+            / (2.0 * reference_scale as f64);
+        let half_height = self.viewport_size.1 as f64 * margin as f64
+            / (2.0 * reference_scale as f64);
         let x0 = ((center_x - half_width - offset_x) / scale_x).max(0.0);
         let x1 = ((center_x + half_width - offset_x) / scale_x).min(width as f64);
         let y0 = ((center_y - half_height - offset_y) / scale_y).max(0.0);
@@ -519,6 +551,7 @@ impl FitsViewer {
     pub fn open_command_line_paths(
         &mut self,
         paths: Vec<std::path::PathBuf>,
+        viewport: (f32, f32),
         cx: &mut Context<Self>,
     ) {
         if !paths.is_empty() {
@@ -535,14 +568,17 @@ impl FitsViewer {
                 let task = cx.background_executor().spawn(async move {
                     let source = Arc::new(FitsSource::open(path)?);
                     let region = source.initial_region();
-                    let tile = source.read_region(region, 1.0)?;
-                    anyhow::Ok((source, tile, region))
+                    let fit_scale = (viewport.0 / region.width as f32)
+                        .min(viewport.1 / region.height as f32)
+                        .min(1.0);
+                    let tile = source.read_region(region, fit_scale)?;
+                    anyhow::Ok((source, tile, region, fit_scale))
                 });
                 let result = task.await;
                 let _ = entity.update(cx, |this, cx| {
                     if let Some(frame) = this.frames.iter_mut().find(|frame| frame.id == id) {
                         match result {
-                            Ok((source, tile, region)) => {
+                            Ok((source, tile, region, fit_scale)) => {
                                 let mut limits = source.stretch;
                                 if limits.1 <= limits.0 {
                                     limits.1 = limits.0 + limits.0.abs().max(1.0) * 1e-10;
@@ -550,7 +586,7 @@ impl FitsViewer {
                                 frame.header = source.header.clone();
                                 frame.image_info = Some((source.width, source.height));
                                 frame.fit_basis = (region.width, region.height);
-                                frame.fit_scale = 1.0;
+                                frame.fit_scale = fit_scale;
                                 frame.stretch_limits = limits;
                                 frame.low_limit_text = format_limit(limits.0);
                                 frame.high_limit_text = format_limit(limits.1);
@@ -799,7 +835,6 @@ impl FitsViewer {
             return;
         }
 
-        let mut requests = Vec::new();
         for frame in &mut self.frames {
             let Some((width, height)) = frame.image_info else {
                 continue;
@@ -810,18 +845,48 @@ impl FitsViewer {
             let Some((pixel_x, pixel_y)) = wcs.world_to_pixel(world.0, world.1) else {
                 continue;
             };
-            let scale = ((source_screen_scale as f64 * wcs.pixel_scale_x() / source_scale)
-                .max(1e-6)) as f32;
-            frame.zoom = (scale / frame.fit_scale).clamp(0.05, 64.0);
+            let scale = (source_screen_scale as f64 * wcs.pixel_scale_x() / source_scale) as f32;
+            if scale <= 0.0 || !scale.is_finite() {
+                continue;
+            }
+            frame.zoom = (scale / frame.fit_scale).clamp(MIN_ZOOM, MAX_ZOOM);
             let scale = frame.fit_scale * frame.zoom;
             frame.pan.0 = (width as f32 / 2.0 + 0.5 - pixel_x as f32) * scale;
             frame.pan.1 = (pixel_y as f32 - height as f32 / 2.0 - 0.5) * scale;
-            if let Some(region) =
-                frame.region_for_viewport(self.viewport_size, VIEWPORT_REGION_SCALE)
-            {
-                requests.push((frame.id, region, scale));
-            }
         }
+
+        let requests = if self.view_mode == ViewMode::MultiImage {
+            let Some(reference) = self.multi_image_reference(None) else {
+                return;
+            };
+            let Some(reference_wcs) = reference.source.as_ref().and_then(|source| source.wcs.as_ref())
+            else {
+                return;
+            };
+            let reference_scale = reference.fit_scale * reference.zoom;
+            self.frames
+                .iter()
+                .enumerate()
+                .filter_map(|(index, frame)| {
+                    let wcs = frame.source.as_ref()?.wcs.as_ref()?;
+                    let (_, _, scale_x, scale_y) = wcs.overlay_mapping(reference_wcs)?;
+                    let region = self.multi_region_for_viewport(index, VIEWPORT_REGION_SCALE)?;
+                    let scale = reference_scale * scale_x.min(scale_y) as f32;
+                    (scale.is_finite() && scale > 0.0).then_some((frame.id, region, scale))
+                })
+                .collect::<Vec<_>>()
+        } else {
+            self.frames
+                .iter()
+                .filter_map(|frame| {
+                    Some((
+                        frame.id,
+                        frame.region_for_viewport(self.viewport_size, VIEWPORT_REGION_SCALE)?,
+                        frame.fit_scale * frame.zoom,
+                    ))
+                })
+                .collect::<Vec<_>>()
+        };
 
         for (frame_id, region, scale) in requests {
             self.request_region_for(frame_id, region, scale, cx);
@@ -1561,7 +1626,7 @@ impl Render for FitsViewer {
                 let frame_id = self.id;
                 self.sync_wcs_lock_from(frame_id, cx);
             } else if self.view_mode == ViewMode::MultiImage {
-                if let Some(frame) = self.frames.iter().find(|frame| frame.source.is_some()) {
+                if let Some(frame) = self.multi_image_reference(None) {
                     self.sync_wcs_lock_from(frame.id, cx);
                 }
             }
@@ -2198,6 +2263,9 @@ impl FitsViewer {
                     return;
                 };
                 let active = this.frames[this.active_frame_index].id == frame_id;
+                let multi_image_anchor = (this.view_mode == ViewMode::MultiImage)
+                    .then(|| this.multi_image_reference(Some(frame_id)).map(|frame| frame.id))
+                    .flatten();
                 let locked_scale = if this.scale_lock {
                     this.frames
                         .iter()
@@ -2269,15 +2337,15 @@ impl FitsViewer {
                 if let Some((limits, mode)) = scale_to_propagate {
                     this.apply_scale_to_all(limits, mode);
                 }
+                if let Some(anchor_id) = multi_image_anchor {
+                    this.sync_wcs_lock_from(anchor_id, cx);
+                } else if active && this.wcs_lock {
+                    this.sync_wcs_lock_from(frame_id, cx);
+                }
                 if active {
                     this.active_limit = None;
                     this.limit_selection = None;
                     this.limit_selection_anchor = None;
-                    if this.wcs_lock {
-                        this.sync_wcs_lock_from(frame_id, cx);
-                    } else if this.view_mode == ViewMode::MultiImage {
-                        this.sync_wcs_lock_from(frame_id, cx);
-                    }
                     this.refresh_cursor_readout();
                     this.refresh_view_histogram();
                 }
@@ -2537,9 +2605,8 @@ impl FitsViewer {
             ViewMode::Columns | ViewMode::Rows => (0..self.frames.len()).collect(),
             ViewMode::MultiImage => {
                 if let Some(target) = self
-                    .frames
-                    .iter()
-                    .find_map(|frame| frame.source.as_ref()?.wcs.as_ref())
+                    .multi_image_reference(None)
+                    .and_then(|frame| frame.source.as_ref()?.wcs.as_ref())
                 {
                     self.frames
                         .iter()
@@ -2604,11 +2671,7 @@ impl FitsViewer {
         {
             let (target_width, target_height, scale, pan, offset_x, offset_y, scale_x, scale_y) =
                 if self.view_mode == ViewMode::MultiImage {
-                    let reference = self
-                        .frames
-                        .iter()
-                        .find(|candidate| candidate.source.is_some())
-                        .unwrap();
+                    let reference = self.multi_image_reference(None).unwrap();
                     let reference_wcs = reference.source.as_ref().unwrap().wcs.as_ref().unwrap();
                     let wcs = frame.source.as_ref().unwrap().wcs.as_ref().unwrap();
                     let (offset_x, offset_y, scale_x, scale_y) =
@@ -2690,10 +2753,7 @@ impl FitsViewer {
                             ))
                             .map(|(id, _, _)| id)
                             .or_else(|| {
-                                this.frames
-                                    .iter()
-                                    .find(|frame| frame.source.is_some())
-                                    .map(|frame| frame.id)
+                                this.multi_image_reference(None).map(|frame| frame.id)
                             });
                         if hovered_frame_id != Some(frame_id) {
                             return;
@@ -2712,7 +2772,7 @@ impl FitsViewer {
                     let (region, scale) = {
                         let frame = &mut this.frames[index];
                         let old_zoom = frame.zoom;
-                        frame.zoom = (old_zoom * 1.1_f32.powf(delta)).clamp(0.05, 64.0);
+                        frame.zoom = (old_zoom * 1.1_f32.powf(delta)).clamp(MIN_ZOOM, MAX_ZOOM);
                         let ratio = frame.zoom / old_zoom;
                         frame.pan.0 *= ratio;
                         frame.pan.1 *= ratio;
@@ -2747,10 +2807,7 @@ impl FitsViewer {
                             ))
                             .map(|(id, _, _)| id)
                             .or_else(|| {
-                                this.frames
-                                    .iter()
-                                    .find(|frame| frame.source.is_some())
-                                    .map(|frame| frame.id)
+                                this.multi_image_reference(None).map(|frame| frame.id)
                             });
                         if hovered_frame_id != Some(frame_id) {
                             return;
